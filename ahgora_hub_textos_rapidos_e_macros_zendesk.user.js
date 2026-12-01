@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ahgora Hub - Textos Rápidos e Macros (Zendesk)
 // @namespace    http://tampermonkey.net/
-// @version      1.0
+// @version      1.1
 // @description  Balão flutuante com textos rápidos (copiar/colar direto no ticket) e busca automática de macros no Zendesk.
 // @author       Delean Mafra
 // @match        https://*.zendesk.com/agent/*
@@ -97,6 +97,7 @@
 
     function elementoVisivel(el) {
         if (!el) return false;
+        if (el.closest('.workspace.is-cached')) return false;
         if (el.getClientRects().length === 0) return false;
         const style = window.getComputedStyle(el);
         if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
@@ -162,7 +163,6 @@
         if (dados.primeiroNome) {
             resultado = resultado.replace(/\{primeiro_nome\}/gi, dados.primeiroNome);
         } else {
-            // Remove vírgula/espaço órfão caso o ticket não tenha nome carregado (ex: "Bom dia, {primeiro_nome}!" -> "Bom dia!")
             resultado = resultado.replace(/,\s*\{primeiro_nome\}/gi, '').replace(/\{primeiro_nome\}/gi, '');
         }
 
@@ -198,19 +198,41 @@
         }
     }
 
+    function dispararCliqueSeguro(el) {
+        if (!el) return;
+        const opts = { bubbles: true, cancelable: true, button: 0 };
+        el.dispatchEvent(new MouseEvent('mousedown', opts));
+        el.dispatchEvent(new MouseEvent('mouseup', opts));
+        el.click();
+    }
+
     function definirValorInputReact(input, valor) {
-        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+        const proto = Object.getPrototypeOf(input);
+        const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set
+            || Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+
         if (setter) {
             setter.call(input, valor);
         } else {
             input.value = valor;
         }
-        input.dispatchEvent(new InputEvent('input', {
-            bubbles: true,
-            cancelable: true,
-            inputType: 'insertText',
-            data: valor
-        }));
+
+        // Força o React a detectar mudança de valor mesmo se o campo já estiver preenchido
+        const tracker = input._valueTracker;
+        if (tracker) {
+            tracker.setValue(valor === '' ? '__reset__' : '');
+        }
+
+        try {
+            input.dispatchEvent(new InputEvent('input', {
+                bubbles: true,
+                cancelable: true,
+                inputType: 'insertText',
+                data: valor
+            }));
+        } catch (e) {
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        }
         input.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
@@ -219,9 +241,9 @@
     // ============================================
     function encontrarEditorMensagemVisivel() {
         const seletores = [
+            '[data-test-id="omnicomposer-rich-text-ckeditor"]',
             '[data-test-id="omnichannel-composer"] .ck-editor__editable[contenteditable="true"]',
             '[data-test-id*="composer"] .ck-editor__editable[contenteditable="true"]',
-            '.pane.left .ck-editor__editable[contenteditable="true"]',
             '.ck.ck-content.ck-editor__editable[contenteditable="true"]',
             '.zendesk-editor--rich-text-comment[contenteditable="true"]',
             'textarea[data-test-id*="composer"]'
@@ -243,6 +265,8 @@
             alternarPainel(false);
         }
 
+        await esperar(30);
+
         const editor = encontrarEditorMensagemVisivel();
         if (!editor) {
             await copiarParaClipboard(textoFinal);
@@ -258,16 +282,13 @@
             const inicio = editor.selectionStart ?? editor.value.length;
             const fim = editor.selectionEnd ?? editor.value.length;
             const novoValor = editor.value.slice(0, inicio) + textoFinal + editor.value.slice(fim);
-            const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value')?.set;
-            if (setter) setter.call(editor, novoValor);
-            else editor.value = novoValor;
-            editor.dispatchEvent(new Event('input', { bubbles: true }));
+            definirValorInputReact(editor, novoValor);
             mostrarToast('📥 Texto inserido no ticket!', 'success');
             return;
         }
 
         // Posiciona o cursor no final caso o foco não estivesse dentro do editor
-        const sel = window.getSelection();
+        const sel = document.getSelection();
         if (sel && (!sel.anchorNode || !editor.contains(sel.anchorNode))) {
             const range = document.createRange();
             range.selectNodeContents(editor);
@@ -311,6 +332,9 @@
             alternarPainel(false);
         }
 
+        // Aguarda finalizar o evento de clique atual no painel flutuante
+        await esperar(40);
+
         const fauxInput = encontrarCampoMacroVisivel();
         if (!fauxInput) {
             await copiarParaClipboard(textoMacro);
@@ -318,27 +342,30 @@
             return;
         }
 
-        // 1. Abre a lista suspensa caso esteja fechada
+        const inputMacro = fauxInput.querySelector('input[role="combobox"], input[data-garden-id="dropdowns.input"], input');
+
+        // 1. Simula o clique para abrir a lista suspensa caso esteja fechada
         if (fauxInput.getAttribute('aria-expanded') !== 'true') {
-            const alvoClique = fauxInput.querySelector('[data-garden-id="dropdowns.select"]') || fauxInput;
-            alvoClique.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
-            alvoClique.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
-            alvoClique.click();
-            await esperar(90);
+            dispararCliqueSeguro(fauxInput);
+            await esperar(100);
         }
 
-        // 2. Localiza o input de pesquisa do combobox (Downshift)
-        const inputMacro = fauxInput.querySelector('input[role="combobox"], input[data-garden-id="dropdowns.input"], input');
+        // Fallback caso o clique no container não tenha expandido
+        if (fauxInput.getAttribute('aria-expanded') !== 'true') {
+            const innerSelect = fauxInput.querySelector('[data-garden-id="dropdowns.select"]');
+            dispararCliqueSeguro(innerSelect || inputMacro || fauxInput);
+            await esperar(100);
+        }
+
         if (!inputMacro) {
             mostrarToast('❌ Campo de pesquisa da macro não encontrado.', 'error');
             return;
         }
 
+        // 2. Foca no input de pesquisa e garante abertura pelo teclado se necessário
         inputMacro.focus();
 
-        // Fallback via seta para baixo se o menu ainda não tiver expandido
         if (fauxInput.getAttribute('aria-expanded') !== 'true') {
-            inputMacro.click();
             inputMacro.dispatchEvent(new KeyboardEvent('keydown', {
                 key: 'ArrowDown',
                 code: 'ArrowDown',
@@ -347,21 +374,23 @@
                 bubbles: true,
                 cancelable: true
             }));
-            await esperar(60);
+            await esperar(80);
         }
 
-        // 3. Limpa e cola o texto de pesquisa para filtrar a lista suspensa
-        definirValorInputReact(inputMacro, '');
-        await esperar(20);
+        // 3. Cola o texto diretamente no campo de pesquisa da macro
         definirValorInputReact(inputMacro, textoMacro);
-        inputMacro.setSelectionRange(textoMacro.length, textoMacro.length);
+        try {
+            inputMacro.setSelectionRange(textoMacro.length, textoMacro.length);
+        } catch (e) {}
 
-        // Garantia extra caso o Zendesk limpe o input ao terminar de montar o menu
-        await esperar(80);
+        // Garantia extra caso o Zendesk redefina o input ao terminar de abrir a lista
+        await esperar(120);
         if (inputMacro.value !== textoMacro) {
             inputMacro.focus();
             definirValorInputReact(inputMacro, textoMacro);
-            inputMacro.setSelectionRange(textoMacro.length, textoMacro.length);
+            try {
+                inputMacro.setSelectionRange(textoMacro.length, textoMacro.length);
+            } catch (e) {}
         }
     }
 
@@ -390,7 +419,6 @@
     styleEl.textContent = `
         * { box-sizing: border-box; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; }
 
-        /* Toast discreto no topo (nunca bloqueia cliques) */
         .toast {
             position: fixed;
             top: 16px;
@@ -414,7 +442,6 @@
         .toast.error   { background: #ef4444; }
         .toast.info    { background: #2563eb; }
 
-        /* Balão Flutuante */
         .fab {
             position: fixed;
             width: 48px;
@@ -438,7 +465,6 @@
         }
         .fab:active { cursor: grabbing; }
 
-        /* Painel Principal */
         .painel {
             position: fixed;
             width: 390px;
@@ -454,7 +480,6 @@
         }
         .painel.aberto { display: flex; }
 
-        /* Cabeçalho */
         .header {
             display: flex;
             align-items: center;
@@ -503,7 +528,6 @@
         }
         .btn-novo:hover { background: #2ea043; }
 
-        /* Abas */
         .abas {
             display: grid;
             grid-template-columns: 1fr 1fr 1fr;
@@ -528,7 +552,6 @@
             border-bottom-color: #58a6ff;
         }
 
-        /* Barra de Pesquisa */
         .busca-box {
             padding: 10px 12px;
             border-bottom: 1px solid #21262d;
@@ -558,7 +581,6 @@
             display: none;
         }
 
-        /* Lista de Cards */
         .lista {
             padding: 10px 12px;
             overflow-y: auto;
@@ -691,7 +713,6 @@
         }
         .acao-secundaria:hover { background: #30363d; color: #fff; }
 
-        /* Formulário de Cadastro / Edição */
         .form-view {
             padding: 14px;
             display: none;
@@ -773,7 +794,6 @@
             margin-top: 4px;
         }
 
-        /* Rodapé Backup */
         .rodape {
             padding: 8px 12px;
             background: #0d1117;
@@ -797,7 +817,6 @@
     `;
     shadow.appendChild(styleEl);
 
-    // Elementos base
     const toastEl = document.createElement('div');
     toastEl.className = 'toast';
     shadow.appendChild(toastEl);
@@ -909,7 +928,6 @@
         const larguraPainel = 390;
         const alturaPainel = Math.min(560, window.innerHeight - 24);
 
-        // Abre acima ou abaixo do botão dependendo do espaço
         let left = fabRect.right - larguraPainel;
         if (left < 12) left = fabRect.left;
         if (left + larguraPainel > window.innerWidth - 12) {
@@ -925,7 +943,6 @@
         painel.style.top = `${Math.max(12, top)}px`;
     }
 
-    // Arrastar o balão flutuante
     let arrastando = false;
     let moveuDuranteClique = false;
     let startX = 0, startY = 0, startRight = 0, startBottom = 0;
@@ -967,7 +984,6 @@
 
     window.addEventListener('resize', aplicarPosicaoFab);
 
-    // Referências internas do Shadow DOM
     const btnFixar = shadow.getElementById('btn-fixar');
     const btnFechar = shadow.getElementById('btn-fechar');
     const btnAbrirForm = shadow.getElementById('btn-abrir-form');
@@ -1003,14 +1019,12 @@
         }
     }
 
-    // Fecha ao clicar fora no Zendesk (apenas se não estiver fixado)
     document.addEventListener('mousedown', (e) => {
         if (!painelAberto || config.fixarPainel) return;
         if (e.target === host || host.contains(e.target)) return;
         alternarPainel(false);
     });
 
-    // Atalho global Alt + Q
     document.addEventListener('keydown', (e) => {
         if (e.altKey && e.key.toLowerCase() === 'q') {
             e.preventDefault();
@@ -1296,7 +1310,6 @@
         renderizarLista();
     });
 
-    // Exportar e Importar JSON
     shadow.getElementById('btn-exportar').addEventListener('click', () => {
         const blob = new Blob([JSON.stringify(itens, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
@@ -1333,7 +1346,6 @@
         reader.readAsText(file);
     });
 
-    // Inicialização final
     atualizarEstadoBotaoFixar();
     aplicarPosicaoFab();
 })();

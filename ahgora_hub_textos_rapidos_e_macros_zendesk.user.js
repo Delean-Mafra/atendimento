@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ahgora Hub - Textos Rápidos e Macros (Zendesk)
 // @namespace    http://tampermonkey.net/
-// @version      1.1
+// @version      1.3
 // @description  Balão flutuante com textos rápidos (copiar/colar direto no ticket) e busca automática de macros no Zendesk.
 // @author       Delean Mafra
 // @match        https://*.zendesk.com/agent/*
@@ -87,6 +87,7 @@
     let config = carregarConfig();
     let painelAberto = false;
     let editandoId = null;
+    let ultimoElementoFocado = null;
 
     // ============================================
     // 2. UTILITÁRIOS E VARIÁVEIS DINÂMICAS DO TICKET
@@ -183,15 +184,34 @@
                 return true;
             } catch (e) {}
         }
+
+        const focoAnterior = document.activeElement;
+        const sel = document.getSelection();
+        const rangesSalvos = [];
+        if (sel) {
+            for (let i = 0; i < sel.rangeCount; i++) {
+                rangesSalvos.push(sel.getRangeAt(i).cloneRange());
+            }
+        }
+
         try {
             const ta = document.createElement('textarea');
             ta.value = texto;
             ta.setAttribute('readonly', '');
-            ta.style.cssText = 'position:fixed;opacity:0;left:-9999px;';
+            ta.style.cssText = 'position:fixed;opacity:0;left:-9999px;top:0;';
             document.body.appendChild(ta);
+            ta.focus({ preventScroll: true });
             ta.select();
             const ok = document.execCommand('copy');
             ta.remove();
+
+            if (sel) {
+                sel.removeAllRanges();
+                rangesSalvos.forEach(r => sel.addRange(r));
+            }
+            if (focoAnterior && focoAnterior !== document.body && typeof focoAnterior.focus === 'function') {
+                try { focoAnterior.focus({ preventScroll: true }); } catch (err) {}
+            }
             return ok;
         } catch (e) {
             return false;
@@ -258,11 +278,36 @@
         return null;
     }
 
+    function salvarFocoExterno() {
+        const ativo = document.activeElement;
+        if (!ativo || ativo === host || ativo === document.body || ativo === document.documentElement) {
+            return;
+        }
+        if (!host.contains(ativo)) {
+            ultimoElementoFocado = ativo;
+        }
+    }
+
+    function restaurarFocoExterno(usarFallbackEditor = false) {
+        if (ultimoElementoFocado && ultimoElementoFocado.isConnected && elementoVisivel(ultimoElementoFocado)) {
+            try {
+                ultimoElementoFocado.focus({ preventScroll: true });
+                return;
+            } catch (e) {}
+        }
+        if (usarFallbackEditor) {
+            const editor = encontrarEditorMensagemVisivel();
+            if (editor) {
+                try { editor.focus({ preventScroll: true }); } catch (e) {}
+            }
+        }
+    }
+
     async function colarNaCaixaDeMensagem(textoOriginal) {
         const textoFinal = processarVariaveis(textoOriginal);
 
         if (!config.fixarPainel) {
-            alternarPainel(false);
+            alternarPainel(false, false);
         }
 
         await esperar(30);
@@ -274,7 +319,8 @@
             return;
         }
 
-        editor.focus();
+        editor.focus({ preventScroll: true });
+        ultimoElementoFocado = editor;
         await esperar(25);
 
         // Caso seja textarea comum
@@ -329,7 +375,7 @@
 
     async function aplicarMacroNoZendesk(textoMacro) {
         if (!config.fixarPainel) {
-            alternarPainel(false);
+            alternarPainel(false, false);
         }
 
         // Aguarda finalizar o evento de clique atual no painel flutuante
@@ -399,19 +445,57 @@
     // ============================================
     const host = document.createElement('div');
     host.id = 'ahgora-hub-zendesk-host';
-    host.style.cssText = 'position: fixed; z-index: 2147483640; top: 0; left: 0; width: 0; height: 0;';
+    host.style.cssText = 'position: fixed; z-index: 2147483640; top: 0; left: 0; width: 0; height: 0; pointer-events: none;';
     document.body.appendChild(host);
 
     const shadow = host.attachShadow({ mode: 'open' });
 
-    // Evita que atalhos globais do Zendesk disparem enquanto o usuário digita nos inputs do painel
+    // Registra continuamente o último campo focado no Zendesk para devolver o foco ao usar Win+V / Copiar / Fechar
+    document.addEventListener('focusin', (e) => {
+        if (e.target && e.target !== host && !host.contains(e.target)) {
+            ultimoElementoFocado = e.target;
+        }
+    }, true);
+
+    function ehCampoDigitacaoShadow(alvo) {
+        if (!alvo || !alvo.tagName) return false;
+        const tag = alvo.tagName.toUpperCase();
+        return tag === 'INPUT' || tag === 'TEXTAREA' || alvo.isContentEditable;
+    }
+
+    // Isola apenas a digitação comum nos inputs do painel sem bloquear Win+V (Meta / Ctrl+V) nem atalhos do sistema
     ['keydown', 'keyup', 'keypress'].forEach(evtName => {
         shadow.addEventListener(evtName, (e) => {
-            if (e.key === 'Escape' && painelAberto) {
-                alternarPainel(false);
+            if (evtName === 'keydown' && e.key === 'Escape' && painelAberto) {
+                e.stopPropagation();
+                alternarPainel(false, true);
                 return;
             }
-            e.stopPropagation();
+
+            // Permite fechar/alternar com Alt + Q mesmo com foco dentro do painel
+            if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.code === 'KeyQ' || (typeof e.key === 'string' && e.key.toLowerCase() === 'q'))) {
+                return;
+            }
+
+            // Nunca intercepta tecla Windows (Win+V) nem atalhos de colar/copiar/selecionar/desfazer
+            if (e.metaKey || e.key === 'Meta' || e.key === 'OS') {
+                return;
+            }
+            if (e.ctrlKey && !e.altKey) {
+                const k = typeof e.key === 'string' ? e.key.toLowerCase() : '';
+                if (['v', 'c', 'x', 'a', 'z', 'y', 'insert'].includes(k) || e.key === 'Control') {
+                    return;
+                }
+            }
+            if (e.shiftKey && e.key === 'Insert') {
+                return;
+            }
+
+            // Só bloqueia propagação para o Zendesk se o usuário estiver digitando em input/textarea do painel
+            const alvoReal = (e.composedPath && e.composedPath()[0]) || e.target;
+            if (ehCampoDigitacaoShadow(alvoReal)) {
+                e.stopPropagation();
+            }
         });
     });
 
@@ -444,6 +528,7 @@
 
         .fab {
             position: fixed;
+            pointer-events: auto;
             width: 48px;
             height: 48px;
             border-radius: 50%;
@@ -467,8 +552,10 @@
 
         .painel {
             position: fixed;
+            pointer-events: auto;
             width: 390px;
-            max-height: 560px;
+            max-width: calc(100vw - 24px);
+            max-height: min(560px, calc(100vh - 24px));
             background: #161b22;
             color: #e6edf3;
             border: 1px solid #30363d;
@@ -487,6 +574,7 @@
             padding: 12px 14px;
             background: #0d1117;
             border-bottom: 1px solid #30363d;
+            flex-shrink: 0;
         }
         .header-titulo {
             font-size: 13.5px;
@@ -528,12 +616,24 @@
         }
         .btn-novo:hover { background: #2ea043; }
 
+        #conteudo-principal {
+            display: flex;
+            flex-direction: column;
+            flex: 1 1 auto;
+            min-height: 0;
+            overflow: hidden;
+        }
+        #conteudo-principal.oculto {
+            display: none;
+        }
+
         .abas {
             display: grid;
             grid-template-columns: 1fr 1fr 1fr;
             background: #0d1117;
             border-bottom: 1px solid #30363d;
             padding: 0 8px;
+            flex-shrink: 0;
         }
         .aba {
             background: transparent;
@@ -556,6 +656,7 @@
             padding: 10px 12px;
             border-bottom: 1px solid #21262d;
             position: relative;
+            flex-shrink: 0;
         }
         .busca-input {
             width: 100%;
@@ -587,7 +688,11 @@
             display: flex;
             flex-direction: column;
             gap: 10px;
+            flex: 1 1 auto;
+            min-height: 0;
             max-height: 390px;
+            scrollbar-width: thin;
+            scrollbar-color: #30363d transparent;
         }
         .lista::-webkit-scrollbar { width: 6px; }
         .lista::-webkit-scrollbar-thumb { background: #30363d; border-radius: 3px; }
@@ -606,6 +711,7 @@
             border-radius: 8px;
             overflow: hidden;
             transition: border-color 0.15s;
+            flex: 0 0 auto;
         }
         .card:hover { border-color: #484f58; }
 
@@ -617,6 +723,7 @@
             justify-content: space-between;
             gap: 8px;
             border-bottom: 1px solid #30363d;
+            flex-shrink: 0;
         }
         .card-titulo-wrap {
             display: flex;
@@ -663,12 +770,12 @@
         .mini-btn.fav-ativo { color: #facc15; }
 
         .card-texto {
-            padding: 8px 10px;
+            margin: 8px 10px 4px;
             font-size: 12px;
             color: #c9d1d9;
             white-space: pre-wrap;
             word-break: break-word;
-            max-height: 68px;
+            max-height: 52px;
             overflow: hidden;
             line-height: 1.4;
         }
@@ -677,6 +784,7 @@
             padding: 6px 10px 8px;
             display: flex;
             gap: 6px;
+            flex-shrink: 0;
         }
         .acao-btn {
             flex: 1;
@@ -718,6 +826,8 @@
             display: none;
             flex-direction: column;
             gap: 10px;
+            flex: 1 1 auto;
+            min-height: 0;
             overflow-y: auto;
         }
         .form-view.aberto { display: flex; }
@@ -803,6 +913,7 @@
             align-items: center;
             font-size: 11px;
             color: #8b949e;
+            flex-shrink: 0;
         }
         .rodape-links { display: flex; gap: 8px; }
         .link-btn {
@@ -898,6 +1009,14 @@
     `;
     shadow.appendChild(painel);
 
+    // Impede que cliques em botões do painel roubem o foco do editor do Zendesk (mantendo o cursor ativo para o Win+V)
+    painel.addEventListener('mousedown', (e) => {
+        const btn = e.target && e.target.closest ? e.target.closest('button') : null;
+        if (btn && btn.id !== 'btn-importar' && btn.id !== 'btn-exportar') {
+            e.preventDefault();
+        }
+    });
+
     // ============================================
     // 5. LÓGICA DO PAINEL E POSICIONAMENTO
     // ============================================
@@ -925,8 +1044,9 @@
 
     function posicionarPainel() {
         const fabRect = fab.getBoundingClientRect();
-        const larguraPainel = 390;
-        const alturaPainel = Math.min(560, window.innerHeight - 24);
+        const larguraPainel = painel.offsetWidth || Math.min(390, window.innerWidth - 24);
+        const alturaMedida = painel.offsetHeight || Math.min(560, window.innerHeight - 24);
+        const alturaPainel = Math.min(alturaMedida, window.innerHeight - 24);
 
         let left = fabRect.right - larguraPainel;
         if (left < 12) left = fabRect.left;
@@ -949,6 +1069,7 @@
 
     fab.addEventListener('mousedown', (e) => {
         if (e.button !== 0) return;
+        salvarFocoExterno();
         arrastando = true;
         moveuDuranteClique = false;
         startX = e.clientX;
@@ -978,7 +1099,7 @@
         if (moveuDuranteClique) {
             salvarConfig(config);
         } else {
-            alternarPainel();
+            alternarPainel(undefined, true);
         }
     });
 
@@ -1007,28 +1128,40 @@
             : 'Fixar painel aberto';
     }
 
-    function alternarPainel(forcarEstado) {
-        painelAberto = typeof forcarEstado === 'boolean' ? forcarEstado : !painelAberto;
+    function alternarPainel(forcarEstado, devolverFocoAoFechar = true) {
+        const novoEstado = typeof forcarEstado === 'boolean' ? forcarEstado : !painelAberto;
+        if (novoEstado && !painelAberto) {
+            salvarFocoExterno();
+        }
+
+        painelAberto = novoEstado;
         painel.classList.toggle('aberto', painelAberto);
+
         if (painelAberto) {
             fecharFormulario();
             renderizarAbas();
             renderizarLista();
             posicionarPainel();
-            setTimeout(() => inputBusca.focus(), 30);
+            setTimeout(() => inputBusca.focus({ preventScroll: true }), 30);
+        } else if (devolverFocoAoFechar) {
+            restaurarFocoExterno(false);
         }
     }
 
     document.addEventListener('mousedown', (e) => {
         if (!painelAberto || config.fixarPainel) return;
-        if (e.target === host || host.contains(e.target)) return;
-        alternarPainel(false);
+        if (e.target === host || host.contains(e.target) || (e.composedPath && e.composedPath().includes(host))) return;
+        alternarPainel(false, false);
     });
 
     document.addEventListener('keydown', (e) => {
-        if (e.altKey && e.key.toLowerCase() === 'q') {
+        if (e.isComposing) return;
+        if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+        if (e.getModifierState && e.getModifierState('AltGraph')) return;
+
+        if (e.altKey && (e.code === 'KeyQ' || (typeof e.key === 'string' && e.key.toLowerCase() === 'q'))) {
             e.preventDefault();
-            alternarPainel();
+            alternarPainel(undefined, true);
         }
     });
 
@@ -1038,7 +1171,7 @@
         atualizarEstadoBotaoFixar();
     });
 
-    btnFechar.addEventListener('click', () => alternarPainel(false));
+    btnFechar.addEventListener('click', () => alternarPainel(false, true));
 
     // ============================================
     // 6. RENDERIZAÇÃO DE ABAS, BUSCA E CARDS
@@ -1074,7 +1207,7 @@
         inputBusca.value = '';
         btnLimparBusca.style.display = 'none';
         renderizarLista();
-        inputBusca.focus();
+        inputBusca.focus({ preventScroll: true });
     });
 
     function renderizarLista() {
@@ -1099,6 +1232,7 @@
                 ? 'Nenhum item encontrado para essa pesquisa.'
                 : 'Nenhum item cadastrado nesta aba. Clique em "+ Novo" acima para criar!';
             listaEl.appendChild(divVazio);
+            if (painelAberto) posicionarPainel();
             return;
         }
 
@@ -1183,6 +1317,7 @@
                 btnCopiar.addEventListener('click', async () => {
                     await copiarParaClipboard(item.texto);
                     mostrarToast('📋 Copiado!', 'success');
+                    restaurarFocoExterno(true);
                 });
 
                 acoes.appendChild(btnAplicarMacro);
@@ -1202,6 +1337,7 @@
                     const textoProcessado = processarVariaveis(item.texto);
                     await copiarParaClipboard(textoProcessado);
                     mostrarToast('📋 Texto copiado!', 'success');
+                    restaurarFocoExterno(true);
                 });
 
                 acoes.appendChild(btnColar);
@@ -1213,6 +1349,8 @@
             card.appendChild(acoes);
             listaEl.appendChild(card);
         });
+
+        if (painelAberto) posicionarPainel();
     }
 
     // ============================================
@@ -1247,7 +1385,7 @@
             const ini = formTexto.selectionStart ?? formTexto.value.length;
             const fim = formTexto.selectionEnd ?? formTexto.value.length;
             formTexto.value = formTexto.value.slice(0, ini) + tag + formTexto.value.slice(fim);
-            formTexto.focus();
+            formTexto.focus({ preventScroll: true });
             formTexto.setSelectionRange(ini + tag.length, ini + tag.length);
         });
     });
@@ -1262,15 +1400,17 @@
         formTitulo.value = itemParaEditar ? itemParaEditar.titulo : '';
         formTexto.value = itemParaEditar ? itemParaEditar.texto : '';
 
-        conteudoPrincipal.style.display = 'none';
+        conteudoPrincipal.classList.add('oculto');
         formCadastro.classList.add('aberto');
-        setTimeout(() => formTitulo.focus(), 30);
+        if (painelAberto) posicionarPainel();
+        setTimeout(() => formTitulo.focus({ preventScroll: true }), 30);
     }
 
     function fecharFormulario() {
         editandoId = null;
         formCadastro.classList.remove('aberto');
-        conteudoPrincipal.style.display = 'block';
+        conteudoPrincipal.classList.remove('oculto');
+        if (painelAberto) posicionarPainel();
     }
 
     btnAbrirForm.addEventListener('click', () => abrirFormulario(null));

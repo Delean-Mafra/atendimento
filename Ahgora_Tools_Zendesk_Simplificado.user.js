@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ahgora Tools - Zendesk Simplificado
 // @namespace    http://tampermonkey.net/
-// @version      1.4
+// @version      1.5
 // @description  Adiciona pesquisa de empresa, cópia rápida de ticket e observação interna automática ao fundir tickets no Zendesk.
 // @author       Delean Mafra
 // @match        https://*.zendesk.com/agent/*
@@ -68,6 +68,7 @@
             font-family: Arial, sans-serif;
             font-size: 14px;
             font-weight: bold;
+            pointer-events: none;
             animation: slideInSearch 0.3s ease-out;
         `;
 
@@ -419,19 +420,11 @@
         if (pendentes.length === 0) return;
 
         processandoFusao = true;
-        let alterouAlgum = false;
 
         try {
-            // Processa um seletor por vez para que a abertura de um não feche o outro
+            // Processa um seletor por vez silenciosamente
             for (const wrapper of pendentes) {
-                const alterou = await alterarDropdownParaInterno(wrapper);
-                if (alterou) {
-                    alterouAlgum = true;
-                }
-            }
-
-            if (alterouAlgum) {
-                mostrarNotificacao('🔒 Comentários da fusão alterados para Observação interna!', 'info');
+                await alterarDropdownParaInterno(wrapper);
             }
         } finally {
             processandoFusao = false;

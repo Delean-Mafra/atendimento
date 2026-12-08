@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Ahgora Tools - Zendesk Simplificado
 // @namespace    http://tampermonkey.net/
-// @version      1.5
+// @version      1.5 
 // @description  Adiciona pesquisa de empresa, cópia rápida de ticket e observação interna automática ao fundir tickets no Zendesk.
 // @author       Delean Mafra
 // @match        https://*.zendesk.com/agent/*
